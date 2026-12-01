@@ -335,7 +335,7 @@ def _validate_graded_tree(repo, revision, domain, state_path, context, verified,
     if len(units) != len(stats['graded_units']):
         raise ValueError('Duplicate canonical unit identity')
     validate_derived(derived.get(ROUTING_MANIFEST_PATH), derived.get(SHARD_TOPOLOGY_PATH),
-                     units, index)
+                     units, index, domain=domain)
     from .graded.feedback import validate_bindings
     validate_bindings(stats['graded_feedback'], units)
     stats['graded_index'] = index

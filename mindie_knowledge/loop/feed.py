@@ -369,7 +369,7 @@ class Feed:
         # graph again before install. Scratch cleanup must not erase this cache.
         snapshot = load_snapshot(
             self.repo, commit, prefix=self.prefix, staging=self.dir / "graded-cache",
-            env=_feed_git_env(), deadline=deadline, cancel=cancel,
+            env=_feed_git_env(), deadline=deadline, cancel=cancel, domain=self.store.domain,
         )
         try:
             installed = install_snapshot(

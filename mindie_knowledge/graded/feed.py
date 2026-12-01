@@ -314,15 +314,18 @@ def _validate_topology(value: dict, units: dict[str, GradedUnit], index: Routing
 
 
 def validate_derived(manifest: dict | None, topology: dict | None,
-                     units: dict[str, GradedUnit], index: RoutingIndex) -> None:
+                     units: dict[str, GradedUnit], index: RoutingIndex, *, domain: str | None = None) -> None:
     """Validate supported derived data against the authoritative units."""
+    if domain == "mindie-sd" and manifest is None:
+        raise ValueError(f"{ROUTING_MANIFEST_PATH}: required for the MindIE-SD publication")
     if manifest is not None:
         _validate_manifest(manifest, units, index)
     if topology is not None:
         _validate_topology(topology, units, index, manifest)
 
 
-def load_snapshot(repo, revision, *, prefix="", staging, env=None, deadline=None, cancel=None) -> GradedSnapshot:
+def load_snapshot(repo, revision, *, prefix="", staging, env=None, deadline=None, cancel=None,
+                  domain: str | None = None) -> GradedSnapshot:
     """Read a complete contract/2 tree; reuse exact staged blobs when present."""
     staging = Path(staging)
     staging.mkdir(parents=True, exist_ok=True)
@@ -357,7 +360,7 @@ def load_snapshot(repo, revision, *, prefix="", staging, env=None, deadline=None
             reader.close()
     index = RoutingIndex(units)
     unit_map = _unit_map(units)
-    validate_derived(manifest, topology, unit_map, index)
+    validate_derived(manifest, topology, unit_map, index, domain=domain)
     from .feedback import validate_bindings
     validate_bindings(feedback, unit_map)
     return GradedSnapshot(tuple(units), files, tuple(feedback), feedback_files, manifest, topology)

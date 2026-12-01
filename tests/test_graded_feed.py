@@ -411,3 +411,43 @@ def test_feed_sync_v2_update_move_and_removal(tmp_path):
         assert store.graded.query("graph capture", include_unknown=True)["results"] == []
     finally:
         store.close()
+
+
+def test_mindie_sd_requires_routing_manifest_before_sync_and_publication(tmp_path):
+    from contextlib import closing
+
+    from mindie_knowledge.publication_check import validate
+
+    domain = "mindie-sd"
+    value = unit("unit-parent")
+    routing_path = "index/routing-manifest.json"
+    index = RoutingIndex([value])
+    manifest = {**index.manifest(), "id_path": {value.id: value.path},
+                "closure": {value.id: list(index.closure[value.id])}}
+    files = {**unit_files(value), routing_path: json.dumps(manifest, sort_keys=True) + "\n"}
+    remote, good = publish(tmp_path, files, domain=domain)
+    config = dict(repository="org/knowledge", ref="main", domain=domain, url=str(remote))
+    with closing(Store(tmp_path / "store", domain)) as store:
+        feed = Feed(store, config)
+        assert validate(remote, good, domain)["entries"] == 1
+        assert feed.sync(force=True)["commit"] == good
+
+        (remote / routing_path).unlink()
+        bad = commit(remote, "omit required routing manifest")
+        receipt = feed.sync(force=True)
+        assert receipt["status"] == "invalid" and receipt["retained_commit"] == good
+        assert routing_path in receipt["detail"]
+        assert set(store.graded._load().units) == {value.id}
+        assert feed.sync(force=True)["retained_commit"] == good
+        with pytest.raises(ValueError, match="routing-manifest"):
+            validate(remote, bad, domain)
+
+        with closing(Store(tmp_path / "empty-store", domain)) as empty:
+            absent = Feed(empty, config).sync(force=True)
+            assert absent["status"] == "invalid" and absent["retained_commit"] is None
+            with pytest.raises(ValueError, match="no graded corpus is installed"):
+                empty.graded._load()
+
+        (remote / routing_path).write_text(files[routing_path], encoding="utf-8", newline="\n")
+        recovered = commit(remote, "restore required routing manifest")
+        assert feed.sync(force=True)["commit"] == recovered
