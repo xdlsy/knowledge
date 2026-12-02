@@ -33,7 +33,7 @@ from mindie_knowledge.community.common import CommunityError, run_argv
 from mindie_knowledge.gitbin import GitUnavailableError, resolve_git
 from mindie_knowledge.gitread import scoped_git_environment, _check_cancel
 from mindie_knowledge.publication_contract import (
-    DATA_FORMAT_V2, FORMATS_BY_SCHEMA, data_format, read_git_contract,
+    DATA_FORMAT_V2, FORMATS_BY_SCHEMA, GRADED_SCHEMA, data_format, read_git_contract,
 )
 from mindie_knowledge.filesystem import filesystem_path, git_path
 from mindie_knowledge.git_layout import feed_repository_path, validate_git_directory
@@ -85,6 +85,7 @@ CANDIDATE_BACKOFF_BASE = 60
 CANDIDATE_BACKOFF_CAP = 3600
 # Clone + fetch + gc of a public knowledge snapshot; matches publication git I/O.
 DEFAULT_SYNC_TIMEOUT_SECONDS = 300.0
+MINDIE_SD_VALIDATION_POLICY = "mindie-sd-routing-manifest/1"
 _ENTRY_RE = re.compile(r"^tasks/[0-9a-f]{64}/(?:index\.md|blocks/[A-Za-z0-9_-]{1,128}\.md)$")
 _FEEDBACK_RE = re.compile(r"^feedback/[^/]+\.json$")
 _METADATA_FILES = {"README.md", "README", "AGENTS.md", "LICENSE", "LICENSE.md",
@@ -446,6 +447,36 @@ class Feed:
             CANDIDATE_BACKOFF_BASE, CANDIDATE_BACKOFF_CAP, attempts
         )
 
+    def _revalidate_active(self, receipt, deadline, cancel):
+        if (not receipt.get("commit") or self.store.domain != "mindie-sd"
+                or receipt.get("contract_schema") != GRADED_SCHEMA
+                or receipt.get("validation_policy") == MINDIE_SD_VALIDATION_POLICY):
+            return receipt
+        from mindie_knowledge.graded.feed import load_snapshot
+
+        active = receipt["commit"]
+        try:
+            load_snapshot(self.repo, active, prefix=self.prefix,
+                          staging=self.dir / "graded-cache", env=_feed_git_env(),
+                          deadline=deadline, cancel=cancel, domain=self.store.domain)
+        except ValueError as exc:
+            # Validate the retained snapshot before fetching/pruning a new tip.
+            # An invalid old feed has no proven fallback; immutable blobs stay.
+            with self.store._write_txn():
+                self.store.graded.retire_feed(self.ident)
+                receipt = dict(receipt, status="invalid", commit=None, entries=0,
+                               invalidated_commit=active, detail=str(exc)[:300],
+                               checked=time.time())
+                self.store.feed_set("feed:" + self.ident, receipt)
+                published = self.store.feed_get("published-commit") or {}
+                if published.get("feed") == self.ident:
+                    self.store.feed_set("published-commit", dict(
+                        published, commit=None, invalidated_commit=active))
+        else:
+            receipt = dict(receipt, validation_policy=MINDIE_SD_VALIDATION_POLICY)
+            self.store.feed_set("feed:" + self.ident, receipt)
+        return receipt
+
     def sync(self, *, force=False, cancel=None, timeout=None):
         if timeout is None:
             timeout = DEFAULT_SYNC_TIMEOUT_SECONDS
@@ -467,6 +498,15 @@ class Feed:
         try:
             self._cancel = cancel
             deadline = time.monotonic() + timeout
+            try:
+                receipt = self._revalidate_active(receipt, deadline, cancel)
+            except (InterruptedError, TimeoutError):
+                raise
+            except OSError as exc:
+                receipt = dict(receipt, status="unavailable", detail=str(exc)[:300],
+                               retained_commit=receipt.get("commit"), checked=time.time())
+                self.store.feed_set(receipt_key, receipt)
+                return receipt
             discovery_key = f"feed-discovery:{self.ident}"
             discovery = self.store.feed_get(discovery_key) or {}
             failures = discovery.get("failures", 0)
@@ -529,6 +569,8 @@ class Feed:
                 result = dict(status="invalid", repository=self.repository,
                               commit=commit, detail=candidate.get("detail", ""),
                               retained_commit=receipt.get("commit"))
+                if receipt.get("invalidated_commit"):
+                    result["invalidated_commit"] = receipt["invalidated_commit"]
                 if candidate.get("error_code"):
                     result.update(error_code=candidate["error_code"], failed_stage="publication-contract")
                 return result
@@ -591,6 +633,8 @@ class Feed:
                 result = dict(status="invalid", repository=self.repository,
                               commit=commit, detail=str(exc)[:300],
                               retained_commit=receipt.get("commit"))
+                if receipt.get("invalidated_commit"):
+                    result["invalidated_commit"] = receipt["invalidated_commit"]
                 if getattr(exc, "code", None):
                     result.update(error_code=exc.code, failed_stage="publication-contract")
                 try:
@@ -631,6 +675,8 @@ class Feed:
                 attempts=candidate["attempts"], checked=time.time(),
                 contract_sha256=contract["sha256"], contract_schema=contract["contract"]["schema"],
             )
+            if self.store.domain == "mindie-sd" and selected_format == DATA_FORMAT_V2:
+                receipt["validation_policy"] = MINDIE_SD_VALIDATION_POLICY
             if installed.get("cleanup_error"):
                 receipt["material_cleanup_error"] = installed["cleanup_error"]
             self._cleanup_receipt(receipt)
